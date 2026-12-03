@@ -324,10 +324,7 @@ impl MaskCursor {
 
         if self.loaded_row_ranges.is_none() {
             let mask_start = self.next_selected_row().unwrap_or(self.mask.len());
-            let end = self
-                .mask
-                .len()
-                .min(mask_start.saturating_add(max_rows.max(1)));
+            let end = self.mask.len().min(mask_start.saturating_add(max_rows.max(1)));
             return Ok(self.scan_chunk(mask_start, end, batch_size));
         }
 
