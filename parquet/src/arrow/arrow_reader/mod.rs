@@ -1597,15 +1597,19 @@ fn read_mask_batch(
     batch_size: usize,
 ) -> Result<Option<RecordBatch>> {
     let mut selected_rows = 0;
-    // Decode at most `batch_size` rows before filtering them, so a sparse mask
-    // keeps the decoded arrays (and their allocations) batch sized.
+    // Under a sparse mask, decode at most `batch_size` rows before filtering
+    // them, so the decoded arrays (and their allocations) stay batch sized.
     let mut pending_rows = 0;
     let mut filter_mask = FilterMaskAccumulator::default();
     let mut pieces: Vec<RecordBatch> = vec![];
 
     while selected_rows < batch_size && !mask_cursor.is_empty() {
-        let mask_chunk = mask_cursor
-            .next_chunk_bounded(batch_size - selected_rows, batch_size - pending_rows)?;
+        let max_rows = if pending_rows < batch_size {
+            batch_size - pending_rows
+        } else {
+            usize::MAX
+        };
+        let mask_chunk = mask_cursor.next_chunk_bounded(batch_size - selected_rows, max_rows)?;
 
         if mask_chunk.initial_skip > 0 {
             let skipped = array_reader.skip_records(mask_chunk.initial_skip)?;
@@ -1637,10 +1641,12 @@ fn read_mask_batch(
         filter_mask.append(mask.values().clone());
         selected_rows += mask_chunk.selected_rows;
         pending_rows += mask_chunk.chunk_rows;
-        if pending_rows >= batch_size && selected_rows < batch_size {
-            let mask = filter_mask
-                .finish()
-                .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
+        // A dense mask selects most decoded rows, so filtering once at the end
+        // is cheaper than filtering pieces and concatenating them.
+        if pending_rows >= batch_size && selected_rows < batch_size / 2 {
+            let mask = filter_mask.finish().ok_or_else(|| {
+                general_err!("Internal Error: decoded Mask batch has no filter values")
+            })?;
             let batch = consume_record_batch(array_reader)?;
             pieces.push(filter_record_batch(&batch, &BooleanArray::from(mask))?);
             filter_mask = FilterMaskAccumulator::default();
@@ -1653,9 +1659,9 @@ fn read_mask_batch(
     }
 
     if pending_rows > 0 {
-        let mask = filter_mask
-            .finish()
-            .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
+        let mask = filter_mask.finish().ok_or_else(|| {
+            general_err!("Internal Error: decoded Mask batch has no filter values")
+        })?;
         let batch = consume_record_batch(array_reader)?;
         pieces.push(filter_record_batch(&batch, &BooleanArray::from(mask))?);
     }
