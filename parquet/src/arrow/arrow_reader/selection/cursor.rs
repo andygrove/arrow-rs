@@ -306,12 +306,26 @@ impl MaskCursor {
     /// The [`ReadPlan`](crate::arrow::arrow_reader::ReadPlan) removes trailing
     /// skips before constructing this cursor. Callers therefore only invoke
     /// this method for a non-empty mask that has another selected row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_chunk(&mut self, batch_size: usize) -> Result<MaskChunk, ParquetError> {
+        self.next_chunk_bounded(batch_size, usize::MAX)
+    }
+
+    /// Like [`Self::next_chunk`], but a chunk covers at most `max_rows` rows
+    /// (selected and unselected) after its first selected row, so a sparse
+    /// mask does not decode an unbounded run of rows into one batch.
+    pub(crate) fn next_chunk_bounded(
+        &mut self,
+        batch_size: usize,
+        max_rows: usize,
+    ) -> Result<MaskChunk, ParquetError> {
         debug_assert!(batch_size > 0);
         debug_assert!(!self.is_empty());
 
         if self.loaded_row_ranges.is_none() {
-            return Ok(self.next_mask_chunk_non_empty(batch_size));
+            let mask_start = self.next_selected_row().unwrap_or(self.mask.len());
+            let end = self.mask.len().min(mask_start.saturating_add(max_rows.max(1)));
+            return Ok(self.scan_chunk(mask_start, end, batch_size));
         }
 
         let mask_start = self.next_selected_row().ok_or_else(|| {
@@ -334,7 +348,9 @@ impl MaskCursor {
 
         Ok(self.scan_chunk(
             mask_start,
-            loaded_range_end.min(self.mask.len()),
+            loaded_range_end
+                .min(self.mask.len())
+                .min(mask_start.saturating_add(max_rows.max(1))),
             batch_size,
         ))
     }

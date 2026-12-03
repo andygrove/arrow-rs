@@ -1597,10 +1597,15 @@ fn read_mask_batch(
     batch_size: usize,
 ) -> Result<Option<RecordBatch>> {
     let mut selected_rows = 0;
+    // Decode at most `batch_size` rows before filtering them, so a sparse mask
+    // keeps the decoded arrays (and their allocations) batch sized.
+    let mut pending_rows = 0;
     let mut filter_mask = FilterMaskAccumulator::default();
+    let mut pieces: Vec<RecordBatch> = vec![];
 
     while selected_rows < batch_size && !mask_cursor.is_empty() {
-        let mask_chunk = mask_cursor.next_chunk(batch_size - selected_rows)?;
+        let mask_chunk = mask_cursor
+            .next_chunk_bounded(batch_size - selected_rows, batch_size - pending_rows)?;
 
         if mask_chunk.initial_skip > 0 {
             let skipped = array_reader.skip_records(mask_chunk.initial_skip)?;
@@ -1631,17 +1636,34 @@ fn read_mask_batch(
 
         filter_mask.append(mask.values().clone());
         selected_rows += mask_chunk.selected_rows;
+        pending_rows += mask_chunk.chunk_rows;
+        if pending_rows >= batch_size && selected_rows < batch_size {
+            let mask = filter_mask
+                .finish()
+                .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
+            let batch = consume_record_batch(array_reader)?;
+            pieces.push(filter_record_batch(&batch, &BooleanArray::from(mask))?);
+            filter_mask = FilterMaskAccumulator::default();
+            pending_rows = 0;
+        }
     }
 
     if selected_rows == 0 {
         return Ok(None);
     }
 
-    let filter_mask = filter_mask
-        .finish()
-        .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
-    let batch = consume_record_batch(array_reader)?;
-    let filtered_batch = filter_record_batch(&batch, &BooleanArray::from(filter_mask))?;
+    if pending_rows > 0 {
+        let mask = filter_mask
+            .finish()
+            .ok_or_else(|| general_err!("Internal Error: decoded Mask batch has no filter values"))?;
+        let batch = consume_record_batch(array_reader)?;
+        pieces.push(filter_record_batch(&batch, &BooleanArray::from(mask))?);
+    }
+    let filtered_batch = if pieces.len() == 1 {
+        pieces.pop().unwrap()
+    } else {
+        arrow_select::concat::concat_batches(&pieces[0].schema(), &pieces)?
+    };
     if filtered_batch.num_rows() != selected_rows {
         return Err(general_err!(
             "filtered rows mismatch selection - expected {}, got {}",
